@@ -344,7 +344,8 @@ def pick_lr(method, model0, data, sp, snapfn, cfg, seed, log, n_trials=0):
         # infeasible: always worse than any feasible lr (log10 <= -1); less violation is better
         return -1.0 - 10.0 - min(math.log10(max(lv / limit, 1.0)) + 1e-9, 20.0)
 
-    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))
+    # few random startup trials so TPE actually guides most of the search (default 10 > our whole budget)
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed, n_startup_trials=5))
     study.enqueue_trial({"lr": 1e-3})
     study.optimize(objective, n_trials=n_trials)
     feas = [t for t in study.trials if t.value is not None and t.value > -10.0]  # feasible: [-5,-1]; infeasible <= -11
@@ -588,7 +589,7 @@ def run_seed(seed, cfg, data, args, log):
         if os.path.exists(rp) and not args.redo:
             continue
         t = time.time()
-        if args.redo and os.path.exists(rp):  # recompute trajectory/metrics, keep the lr found before
+        if args.redo and os.path.exists(rp) and not args.redo_lr:  # recompute trajectory/metrics, keep the lr found before
             lr = json.load(open(rp))["lr"]
             log(f"[seed {seed}] redo {method} with previous lr={lr:g}")
         else:
@@ -706,6 +707,7 @@ def main():
     ap.add_argument("--seeds", type=int, nargs="*")
     ap.add_argument("--methods", nargs="*", default=["ga", "ft", "salun", "scrub"])
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--redo_lr", action="store_true", help="with --redo: also redo the lr search")
     ap.add_argument("--redo", action="store_true",
                     help="recompute unlearning trajectories/metrics even if results exist (reuses the saved lr)")
     ap.add_argument("--unlearn_epochs", type=int, default=None, help="MAX unlearning epochs (1 epoch = 1 pass over F)")

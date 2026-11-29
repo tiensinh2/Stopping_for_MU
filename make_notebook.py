@@ -52,23 +52,31 @@ code("""
 """)
 
 md("""
-## 3. Chạy full — 1 seed (seed 0), 1 GPU
-Learning rate unlearning được tìm bằng **Optuna** (`--optuna_trials 12`). Quy tắc vẫn là: lr lớn nhất sao cho L_V sau 200 bước không vượt 1.2·L_V(0).
-`--unlearn_epochs 300` là **giới hạn tối đa**: unlearning dừng sớm khi luật J-online kích hoạt. Thêm `--no_early_stop` nếu muốn quỹ đạo đầy đủ.
+## 3. Chạy full — 3 seed (0, 1, 2), chia 2 GPU chạy song song
+GPU0 chạy seed 0 và 1, GPU1 chạy seed 2. Learning rate unlearning được tìm bằng **Optuna** (`--optuna_trials 24`, 5 trial khởi động ngẫu nhiên rồi TPE dẫn hướng).
+Quy tắc vẫn là: lr lớn nhất sao cho L_V sau 200 bước không vượt 1.2·L_V(0).
+`--unlearn_epochs 300` là **giới hạn tối đa**: unlearning dừng sớm khi luật J-online kích hoạt. Thêm `--no_early_stop` vào `common` nếu muốn quỹ đạo đầy đủ.
 Nếu session bị ngắt, chạy lại cell: checkpoint và kết quả đã xong được bỏ qua. Bước này chỉ chạy giai đoạn 1, 2, oracle và **kiểm tra tiền đề** (bước 2-3).
 """)
 code("""
 import subprocess, os
 OUT = "/kaggle/working/runs/full"
 os.makedirs(OUT, exist_ok=True)
-common = f"--preset full --out {OUT} --data /kaggle/working/data --seeds 0 --gpu 0 --optuna_trials 12 --unlearn_epochs 300"
-proc = subprocess.Popen(f"python mu_experiment.py {common} --stage train > {OUT}/stdout_train.txt 2>&1", shell=True)
-print("started", proc.pid)
+common = f"--preset full --out {OUT} --data /kaggle/working/data --optuna_trials 24 --unlearn_epochs 300"
+GPU_SEEDS = {0: "0 1", 1: "2"}   # gpu -> seeds
+import torchvision  # download once BEFORE launching 2 processes, to avoid a download race
+torchvision.datasets.CIFAR10("/kaggle/working/data", train=True, download=True)
+torchvision.datasets.CIFAR10("/kaggle/working/data", train=False, download=True)
+def launch(stage, tag):
+    return [subprocess.Popen(f"python mu_experiment.py {common} --gpu {g} --seeds {s} --stage {stage} > {OUT}/stdout_{tag}_gpu{g}.txt 2>&1", shell=True)
+            for g, s in GPU_SEEDS.items()]
+procs = launch("train", "train")
+print("started", [p.pid for p in procs])
 """)
 
 md("Theo dõi tiến độ (chạy lại cell bất kỳ lúc nào).")
 code("""
-!tail -n 20 /kaggle/working/runs/full/log_gpu0.txt
+!tail -n 12 /kaggle/working/runs/full/log_gpu0.txt; echo ------; tail -n 12 /kaggle/working/runs/full/log_gpu1.txt
 """)
 
 md("""
@@ -83,22 +91,27 @@ for f in sorted(glob.glob("/kaggle/working/runs/full/seed*/premise.json")):
 
 md("## 5. Chạy unlearning (bước 4) — chỉ khi tiền đề không bị bác bỏ và cell train ở trên đã xong")
 code("""
-proc.wait()
-!python mu_experiment.py {common} --stage unlearn 2>&1 | tail -n 80
+for p in procs: p.wait()
+procs = launch("unlearn", "unlearn")
+for p in procs: p.wait()
+!tail -n 40 /kaggle/working/runs/full/log_gpu0.txt; echo ------; tail -n 40 /kaggle/working/runs/full/log_gpu1.txt
 """)
 
 md('''
-### 5b. Tính lại kết quả cũ với metric MU mới (MIA, RMIA, JS)
-Dùng khi đã có `results_*.json` từ lần chạy trước (chưa có metric MIA). `--redo` giữ nguyên lr đã chọn, chạy lại quỹ đạo và tính thêm các metric.
-Thêm `--no_early_stop` để có quỹ đạo đầy đủ (so sánh các luật công bằng). Bỏ qua cell này nếu vừa chạy cell 5 trên bản code mới.
+### 5b. Chạy lại unlearning với quỹ đạo đầy đủ (không dừng sớm)
+Dùng khi muốn so sánh các luật dừng công bằng trên quỹ đạo đầy đủ, hoặc khi đã có `results_*.json` từ lần chạy cũ (chưa có metric MIA, hoặc lr cũ).
+`--redo` chạy lại quỹ đạo và tính thêm các metric MU; `--redo_lr` tìm lại lr bằng Optuna mới (xoá dòng này để giữ lr cũ). `--no_early_stop` cho quỹ đạo đầy đủ.
+Checkpoint (theta_pre, theta0, oracle) không phải train lại. Bỏ qua cell này nếu chỉ cần kết quả dừng sớm từ cell 5.
 ''')
 code("""
-!python mu_experiment.py {common} --stage unlearn --redo --no_early_stop 2>&1 | tail -n 40
+procs = [subprocess.Popen(f"python mu_experiment.py {common} --gpu {g} --seeds {s} --stage unlearn --redo --redo_lr --no_early_stop > {OUT}/stdout_redo_gpu{g}.txt 2>&1", shell=True)
+         for g, s in GPU_SEEDS.items()]
+for p in procs: p.wait()
 """)
 
-md("## 6. Tổng hợp bảng kết quả và tiêu chí (mục 6-7)")
+md("## 6. Tổng hợp bảng kết quả và tiêu chí (mục 6-7), median qua 3 seed")
 code("""
-!python mu_experiment.py --preset full --out /kaggle/working/runs/full --stage aggregate
+!python mu_experiment.py --preset full --out /kaggle/working/runs/full --stage aggregate --seeds 0 1 2
 """)
 code("""
 from IPython.display import Markdown
