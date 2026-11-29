@@ -190,6 +190,8 @@ def make_snapfn(data, sp, cfg):
     def snap(model):
         lg = eval_logits(model, data, all_idx)
         loss = Fn.cross_entropy(lg, ys, reduction="none")
+        lp = Fn.log_softmax(lg, 1)
+        ent = -(lp.exp() * lp).sum(1)
         correct = (lg.argmax(1) == ys).float()
         out = {}
         for n, k in enumerate("RFVT"):
@@ -199,6 +201,10 @@ def make_snapfn(data, sp, cfg):
             if k == "F":
                 out["ell"] = loss[a:b].cpu().numpy()
                 out["probF"] = torch.softmax(lg[a:b], 1).cpu().numpy()
+            if k in ("V", "T"):  # per-sample loss for RMIA / loss-MIA
+                out["loss" + k] = loss[a:b].cpu().numpy()
+            if k in ("R", "F", "T"):  # per-sample entropy for MIA-efficacy
+                out["ent" + k] = ent[a:b].cpu().numpy()
         return out
 
     return snap
@@ -374,6 +380,62 @@ def j_online(J, q=10):
     return best_k
 
 
+# ---- MU metrics: membership inference of F vs. held-out T, with retrain (oracle) models as reference.
+# Forgetting works if F looks like non-member data: AUC ~ 0.5, TPR@1%FPR ~ 1%; compare to the retrain value.
+RMIA_A, RMIA_GAMMA = 0.3, 2.0
+
+
+def _auc(pos, neg):
+    from sklearn.metrics import roc_auc_score
+    y = np.r_[np.ones(len(pos)), np.zeros(len(neg))]
+    return float(roc_auc_score(y, np.r_[pos, neg]))
+
+
+def _tpr_at_fpr(pos, neg, fpr=0.01):
+    return float((np.asarray(pos) > np.quantile(neg, 1 - fpr)).mean())
+
+
+def _rmia_ratio(loss, ref_losses):
+    """Offline RMIA: Pr(x|theta) / Pr(x), Pr(x) ~ 0.5*((1+a)*mean_ref Pr(x|ref) + (1-a)) (refs = retrain models)."""
+    p = np.exp(-np.asarray(loss, np.float64))
+    pref = np.mean([np.exp(-np.asarray(r, np.float64)) for r in ref_losses], 0)
+    return p / (0.5 * ((1 + RMIA_A) * pref + (1 - RMIA_A)))
+
+
+def _rmia_score(x_ratio, z_ratio):
+    """Fraction of population samples z with ratio_x / ratio_z >= gamma."""
+    zs = np.sort(RMIA_GAMMA * z_ratio)
+    return np.searchsorted(zs, x_ratio, side="right") / len(zs)
+
+
+def _mia_eff(entR, entT, entF, seed=0):
+    """SalUn MIA-efficacy: logistic regression on entropy (retain=member vs test=non-member),
+    returns the fraction of F predicted as NON-member (higher = more forgotten)."""
+    from sklearn.linear_model import LogisticRegression
+    rng = np.random.RandomState(seed)
+    n = min(len(entR), len(entT))
+    f = lambda e: np.log(np.asarray(e, np.float64) + 1e-8).reshape(-1, 1)
+    X = np.r_[f(entR[rng.choice(len(entR), n, replace=False)]), f(entT[rng.choice(len(entT), n, replace=False)])]
+    mu, sd = X.mean(), X.std() + 1e-8
+    clf = LogisticRegression(class_weight="balanced").fit((X - mu) / sd, np.r_[np.ones(n), np.zeros(n)])
+    return float((clf.predict((f(entF) - mu) / sd) == 0).mean())
+
+
+def _js(p, q):
+    kl = lambda a, b: np.sum(a * (np.log(np.clip(a, 1e-8, 1)) - np.log(np.clip(b, 1e-8, 1))), 1)
+    m = 0.5 * (p + q)
+    return float(np.mean(0.5 * kl(p, m) + 0.5 * kl(q, m)))
+
+
+def mu_metrics(ell, lossT, lossV, entR, entF, entT, ref):
+    """ref: dict F/T/V -> list of per-sample loss arrays of the retrain (oracle) reference models."""
+    zr = _rmia_ratio(lossV, ref["V"])  # population for RMIA
+    sF = _rmia_score(_rmia_ratio(ell, ref["F"]), zr)
+    sT = _rmia_score(_rmia_ratio(lossT, ref["T"]), zr)
+    return dict(mia_eff=_mia_eff(entR, entT, entF), loss_auc=_auc(-np.asarray(ell), -np.asarray(lossT)),
+                rmia_auc=_auc(sF, sT), rmia_tpr=_tpr_at_fpr(sF, sT))
+
+
 def oracle_stats(oracle_snaps):
     ells = np.stack([o["ell"] for o in oracle_snaps])  # (m, nF)
     mu = ells.mean(0)
@@ -382,7 +444,13 @@ def oracle_stats(oracle_snaps):
     mean = {k: float(np.mean([o[k] for o in oracle_snaps]))
             for k in ["L_R", "L_F", "L_V", "L_T", "A_F", "A_R", "A_V", "A_T"]}
     probs = np.mean([o["probF"] for o in oracle_snaps], 0)
-    return dict(mu=mu, nu=float(nu), mean=mean, probs=probs)
+    refs = {k: [o[key] for o in oracle_snaps] for k, key in (("F", "ell"), ("T", "lossT"), ("V", "lossV"))}
+    loo = []  # each oracle is scored with the OTHER oracles as references (leave-one-out)
+    for i, o in enumerate(oracle_snaps):
+        r_i = {k: [v for jx, v in enumerate(vs) if jx != i] for k, vs in refs.items()}
+        loo.append(mu_metrics(o["ell"], o["lossT"], o["lossV"], o["entR"], o["entF"], o["entT"], r_i))
+    mia = {k: float(np.mean([l[k] for l in loo])) for k in loo[0]}
+    return dict(mu=mu, nu=float(nu), mean=mean, probs=probs, refs=refs, mia=mia)
 
 
 def metrics_at(snap, j, orc, dFs, regret_ref, extra_auc=None):
@@ -394,9 +462,13 @@ def metrics_at(snap, j, orc, dFs, regret_ref, extra_auc=None):
     gkl = float(np.mean(np.sum(pO * (np.log(np.clip(pO, 1e-8, 1)) - np.log(p)), 1)))
     gaps = {k: abs(float(snap[k][j]) - orc["mean"][k]) for k in orc["mean"]}
     dFs_j = dFs[j] if dFs is not None else dF
+    mm = mu_metrics(ell, snap["lossT"][j], snap["lossV"][j], snap["entR"][j], snap["entF"][j], snap["entT"][j],
+                    orc["refs"])
+    mia = dict(mm, js_F=_js(snap["probF"][j], pO))
+    mia_gap = {k: abs(mm[k] - orc["mia"][k]) for k in mm}
     return dict(dF_nu=dF / nu, regret=(dFs_j - regret_ref) / nu, dAT=gaps["A_T"],
                 gapavg=float(np.mean([gaps[k] for k in ["A_F", "A_R", "A_V", "A_T"]])),
-                G_KL=gkl, auc_gap=extra_auc, gaps=gaps)
+                G_KL=gkl, auc_gap=extra_auc, gaps=gaps, mia=mia, mia_gap=mia_gap)
 
 
 def evaluate_rules(traj, pre, orc, LF_pre, cfg):
@@ -500,7 +572,7 @@ def run_seed(seed, cfg, data, args, log):
                    dLF_pre_nu=abs(LF_pre - orc["mean"]["L_F"]) / orc["nu"],
                    LF_pre=LF_pre, LF_oracle=orc["mean"]["L_F"], A_T_pre=float(pre["A_T"][0]),
                    A_T_oracle=orc["mean"]["A_T"], F_learned=bool(f_learned),
-                   LF_theta0=s0["L_F"], A_T_theta0=s0["A_T"])
+                   LF_theta0=s0["L_F"], A_T_theta0=s0["A_T"], oracle_mia=orc["mia"])
     json.dump(premise, open(path("premise.json"), "w"), indent=1)
     log(f"[seed {seed}] PREMISE d_pre/nu = {premise['d_pre_nu']:.2f} (<=5 ok, >10 reject); "
         f"|L_F^pre - L_F oracle|/nu = {premise['dLF_pre_nu']:.2f}")
@@ -513,11 +585,15 @@ def run_seed(seed, cfg, data, args, log):
     # Unlearning
     for method in args.methods:
         rp = path(f"results_{method}.json")
-        if os.path.exists(rp):
+        if os.path.exists(rp) and not args.redo:
             continue
         t = time.time()
-        log(f"[seed {seed}] unlearn {method}: lr selection")
-        lr = pick_lr(method, theta0, data, sp, snapfn, cfg, seed, log, args.optuna_trials)
+        if args.redo and os.path.exists(rp):  # recompute trajectory/metrics, keep the lr found before
+            lr = json.load(open(rp))["lr"]
+            log(f"[seed {seed}] redo {method} with previous lr={lr:g}")
+        else:
+            log(f"[seed {seed}] unlearn {method}: lr selection")
+            lr = pick_lr(method, theta0, data, sp, snapfn, cfg, seed, log, args.optuna_trials)
         steps = cfg["steps"]
         if cfg.get("unlearn_epochs"):  # 1 epoch = 1 pass over F
             steps = cfg["unlearn_epochs"] * math.ceil(len(sp["F"]) / cfg["bs"])
@@ -576,6 +652,20 @@ def aggregate(args, cfg):
             rows = [R[s]["rules"][rule] for s in R]
             lines.append(f"| {rule} | " + " | ".join(
                 med_iqr([r[m] for r in rows]) for m in ["k", "dF_nu", "regret", "dAT", "gapavg", "G_KL", "auc_gap"]) + " |")
+        if all("mia" in R[s]["rules"]["none"] for s in R):
+            cols = [("mia_eff", "MIA-eff (SalUn)"), ("loss_auc", "loss-MIA AUC"), ("rmia_auc", "RMIA AUC"),
+                    ("rmia_tpr", "RMIA TPR@1%FPR")]
+            lines += ["", f"MU metrics vs retrain, method {method} (cell = value / abs gap to retrain; "
+                      "AUC ~0.5 and low TPR = forgotten; MIA-eff higher = forgotten; JS_F lower = closer to retrain)", "",
+                      "| rule | " + " | ".join(c[1] for c in cols) + " | JS_F |", "|---" * (len(cols) + 2) + "|"]
+            if all("oracle_mia" in prem[s] for s in R):
+                lines.append("| retrain (oracle, leave-one-out refs) | " + " | ".join(
+                    f"{np.median([prem[s]['oracle_mia'][k] for s in R]):.3f} / 0" for k, _ in cols) + " | 0 |")
+            for rule in rules_order:
+                rows = [R[s]["rules"][rule] for s in R]
+                cells = [f"{np.median([r['mia'][k] for r in rows]):.3f} / {np.median([r['mia_gap'][k] for r in rows]):.3f}"
+                         for k, _ in cols]
+                lines.append(f"| {rule} | " + " | ".join(cells) + f" | {np.median([r['mia']['js_F'] for r in rows]):.3f} |")
         lines += ["", f"Sensitivity to lambda (J-argmin), method {method}:", "",
                   "| lambda | k_hat | d_F/nu | regret | abs(dA_T) |", "|---|---|---|---|---|"]
         for lam in LAMBDAS:
@@ -616,6 +706,8 @@ def main():
     ap.add_argument("--seeds", type=int, nargs="*")
     ap.add_argument("--methods", nargs="*", default=["ga", "ft", "salun", "scrub"])
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--redo", action="store_true",
+                    help="recompute unlearning trajectories/metrics even if results exist (reuses the saved lr)")
     ap.add_argument("--unlearn_epochs", type=int, default=None, help="MAX unlearning epochs (1 epoch = 1 pass over F)")
     ap.add_argument("--optuna_trials", type=int, default=0,
                     help="if >0, search lr with Optuna (TPE) instead of the descending grid")

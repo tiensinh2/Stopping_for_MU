@@ -45,7 +45,7 @@ print(os.getcwd(), os.listdir("."))
 
 md("## 2. Cài Optuna và smoke test (vài phút) — kiểm tra pipeline đi hết từ giai đoạn 1 đến phân tích")
 code("""
-!pip -q install optuna
+!pip -q install optuna scikit-learn
 """)
 code("""
 !python mu_experiment.py --preset smoke --out /kaggle/working/runs/smoke --data /kaggle/working/data --gpu 0 --seeds 0 --methods ga ft --optuna_trials 4 --unlearn_epochs 30
@@ -85,6 +85,15 @@ md("## 5. Chạy unlearning (bước 4) — chỉ khi tiền đề không bị b
 code("""
 proc.wait()
 !python mu_experiment.py {common} --stage unlearn 2>&1 | tail -n 80
+""")
+
+md('''
+### 5b. Tính lại kết quả cũ với metric MU mới (MIA, RMIA, JS)
+Dùng khi đã có `results_*.json` từ lần chạy trước (chưa có metric MIA). `--redo` giữ nguyên lr đã chọn, chạy lại quỹ đạo và tính thêm các metric.
+Thêm `--no_early_stop` để có quỹ đạo đầy đủ (so sánh các luật công bằng). Bỏ qua cell này nếu vừa chạy cell 5 trên bản code mới.
+''')
+code("""
+!python mu_experiment.py {common} --stage unlearn --redo --no_early_stop 2>&1 | tail -n 40
 """)
 
 md("## 6. Tổng hợp bảng kết quả và tiêu chí (mục 6-7)")
