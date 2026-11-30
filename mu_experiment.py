@@ -12,6 +12,7 @@ Usage:
 """
 import argparse
 import copy
+import csv
 import json
 import math
 import os
@@ -574,6 +575,7 @@ def run_seed(seed, cfg, data, args, log):
                    LF_pre=LF_pre, LF_oracle=orc["mean"]["L_F"], A_T_pre=float(pre["A_T"][0]),
                    A_T_oracle=orc["mean"]["A_T"], F_learned=bool(f_learned),
                    LF_theta0=s0["L_F"], A_T_theta0=s0["A_T"], oracle_mia=orc["mia"], oracle_mean=orc["mean"])
+    np.save(path("oracle_mu.npy"), orc["mu"])  # per-sample retrain loss on F, for gap-vs-step plots
     json.dump(premise, open(path("premise.json"), "w"), indent=1)
     log(f"[seed {seed}] PREMISE d_pre/nu = {premise['d_pre_nu']:.2f} (<=5 ok, >10 reject); "
         f"|L_F^pre - L_F oracle|/nu = {premise['dLF_pre_nu']:.2f}")
@@ -637,6 +639,7 @@ def aggregate(args, cfg):
     rules_order = ["none"] + [f"K{K}" for K in cfg["fixed_K"]] + ["heldout", "rollback", "J_l1", "Jonline",
                                                                   "oracle_best"]
     verdict = {}
+    csv_rows = []
     for method in args.methods:
         R = {}
         for s in prem:
@@ -645,6 +648,16 @@ def aggregate(args, cfg):
                 R[s] = json.load(open(rp))
         if not R:
             continue
+        for s in R:  # long-format table with every metric per (method, seed, rule) -> results_all.csv
+            for rule in rules_order + [f"J_l{lam:g}" for lam in LAMBDAS if f"J_l{lam:g}" not in rules_order]:
+                r = R[s]["rules"][rule]
+                row = dict(method=method, seed=s, rule=rule, lr=R[s]["lr"], stopped_step=R[s].get("stopped_step"),
+                           k=r["k"], dF_nu=r["dF_nu"], regret=r["regret"], dAT=r["dAT"], gapavg=r["gapavg"],
+                           G_KL=r["G_KL"], auc_gap=r["auc_gap"])
+                row.update({"gap_" + k: v for k, v in r["gaps"].items()})
+                row.update(r.get("mia", {}))
+                row.update({"mia_gap_" + k: v for k, v in r.get("mia_gap", {}).items()})
+                csv_rows.append(row)
         lines += [f"## Method: {method} (seeds: {list(R)}; lr per seed: {[R[s]['lr'] for s in R]})", "",
                   "median [q25,q75] over seeds", "",
                   "| rule | k_hat | d_F/nu | regret | abs(dA_T) | gapavg | G_KL | auc_gap |",
@@ -707,6 +720,12 @@ def aggregate(args, cfg):
               f"premise rejected = {premise_rejected}.", ""]
     txt = "\n".join(lines)
     open(os.path.join(args.out, "results.md"), "w", encoding="utf-8").write(txt)
+    if csv_rows:
+        fields = list(dict.fromkeys(k for row in csv_rows for k in row))
+        with open(os.path.join(args.out, "results_all.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fields, restval="")
+            w.writeheader()
+            w.writerows(csv_rows)
     print(txt)
 
 
