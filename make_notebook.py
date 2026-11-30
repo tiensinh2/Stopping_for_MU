@@ -109,6 +109,18 @@ procs = [subprocess.Popen(f"python mu_experiment.py {common} --gpu {g} --seeds {
 for p in procs: p.wait()
 """)
 
+md('''
+### 5c. Cập nhật `premise.json` cho bảng gap tới retrain (chạy sau `git pull`, nhanh vì chỉ nạp checkpoint)
+Bảng "Gap to RETRAIN" cần giá trị tuyệt đối của retrain (`oracle_mean`) trong `premise.json`. Các lần chạy cũ chưa có trường này.
+Cell này nạp lại `theta_pre/theta0/oracle*.pt` đã lưu (không train lại) và ghi lại `premise.json`. Không đụng tới `results_*.json`.
+''')
+code("""
+procs = launch("train", "premise")
+for p in procs: p.wait()
+import json
+print(json.load(open(f"{OUT}/seed0/premise.json")).get("oracle_mean"))
+""")
+
 md("## 6. Tổng hợp bảng kết quả và tiêu chí (mục 6-7), median qua 3 seed")
 code("""
 !python mu_experiment.py --preset full --out /kaggle/working/runs/full --stage aggregate --seeds 0 1 2
