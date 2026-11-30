@@ -731,12 +731,15 @@ def aggregate(args, cfg):
 
 # ----------------------------------------------------------------------------- tune J (lambda, q) with Optuna
 # Works only on saved trajectories (traj_*.npz, premise.json, oracle_mu.npy): CPU, no GPU, no re-unlearning.
-# Score of a snapshot k = mean over 9 metrics (8 loss/acc gaps to retrain + d_F/nu) of its percentile rank among the
-# snapshots of the same trajectory (0 = best snapshot of the trajectory on every metric). Scale-free, in [0, 1].
+# Score of a snapshot k = mean over 7 metrics (gaps to retrain of L_R, L_F, L_V, A_R, A_F, A_V and d_F/nu) of its
+# percentile rank among the snapshots of the same trajectory (0 = best). Scale-free, in [0, 1].
+# The test set T (L_T, A_T) is NOT in the objective: T is the same in every seed, so leave-one-seed-out cannot
+# protect it. L_T / A_T gaps are only reported (held-out).
 # The J parameters are tuned on the OTHER seeds and applied to the held-out seed (leave-one-seed-out), so the
 # reported numbers are not fitted to the seed they are measured on. The tuning uses retrain only on tuning seeds;
 # the tuned rule itself needs no retrain when applied to a new run.
 TUNE_KEYS = ["L_R", "L_F", "L_V", "L_T", "A_R", "A_F", "A_V", "A_T"]
+TUNE_HELDOUT = {"L_T", "A_T"}  # test-set metrics: reported, never optimised
 
 
 def _tune_load(out, seed, method):
@@ -752,7 +755,8 @@ def _tune_load(out, seed, method):
                  + [np.abs(t["ell"] - mu).mean(1) / pr["nu"]], 1)  # (n, 9); last column = d_F/nu
     n = len(G)
     P = (rankdata(G, axis=0) - 1) / max(n - 1, 1)
-    return dict(n=n, LR=t["L_R"], LF=t["L_F"], LV=t["L_V"], LFpre=pr["LF_pre"], G=G, score=P.mean(1))
+    cols = [i for i, k in enumerate(TUNE_KEYS + ["dF_nu"]) if k not in TUNE_HELDOUT]
+    return dict(n=n, LR=t["L_R"], LF=t["L_F"], LV=t["L_V"], LFpre=pr["LF_pre"], G=G, score=P[:, cols].mean(1))
 
 
 def _k_of(rule, p, lam=1.0, q=10):
@@ -790,7 +794,8 @@ def tune(args, cfg):
     names = TUNE_KEYS + ["dF_nu"]
     rows, lines = [], ["# Tune J (lambda, q) with Optuna, leave-one-seed-out", "",
                        f"Optuna TPE, {args.tune_trials} trials per fit. score = mean percentile rank (0 best) of the chosen "
-                       "snapshot over 9 metrics (8 loss/acc gaps to retrain + d_F/nu), within its own trajectory. "
+                       "snapshot over 7 metrics (gaps to retrain of L_R, L_F, L_V, A_R, A_F, A_V and d_F/nu), within its own "
+                       "trajectory. L_T and A_T (test set) are NOT optimised: they are held-out columns. "
                        "Each seed is scored with parameters tuned on the other seeds only.", ""]
     for method in args.methods:
         P = {s: _tune_load(args.out, s, method) for s in seeds}
