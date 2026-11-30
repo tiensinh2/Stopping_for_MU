@@ -197,7 +197,25 @@ from IPython.display import Markdown
 Markdown(open(f"{OUT}/tune_results.md", encoding="utf-8").read())
 """)
 
-md("## 11. Nén kết quả để tải về\nTạo `/kaggle/working/results_bundle.zip` gồm `results.md`, `results_all.csv`, `tune_results.md/csv`, `gap_vs_step.png`, các `premise.json`, `results_*.json`, `traj_*.npz`, `oracle_mu.npy` và log (bỏ qua file checkpoint `.pt` cho nhẹ). Bấm **Save Version** để file nằm trong tab Output.")
+md("""## 11. Unlearn tiếp tới khi gần retrain nhất: epoch nào?
+Với mỗi (phương pháp, lr), cell này **tiếp tục unlearn vượt trần 300 epoch** cho tới khi mô hình gần retrain thật nhất có thể, rồi ghi **epoch đạt cực tiểu gap**, và so với epoch mà J-argmin và J-online chọn để đo hai điểm cách nhau bao nhiêu epoch.
+
+- Chạy tiếp từ θ0 với cùng seed và lr đã chọn (Optuna), có eval và lưu snapshot mỗi 10 bước. Dừng khi cả d_F/ν (làm mượt 3 điểm) lẫn gap trung bình A_F, A_R, A_V không cải thiện trong `--patience` snapshot liên tiếp (mặc định 30 = 7,5 epoch), hoặc khi chạm `--toretrain_max_epochs` (mặc định 1000). **Tập test không dùng để dừng.**
+- Quỹ đạo lưu ở `traj_<method>_toretrain.npz`. Cột "at end" cho biết seed nào chưa đạt cực tiểu (cực tiểu nằm ở cuối quỹ đạo, nên epoch thật còn lớn hơn).
+- Muốn thử lr khác, thêm `--lr_mults 0.3 1 3` (lr = lr Optuna × hệ số).
+- Cái này **dùng retrain nên chỉ là chẩn đoán/cận trên**, không phải luật dừng. Báo cáo: `toretrain_results.md/csv`.""")
+code("""
+procs = launch("toretrain", "toretrain", extra="--lr_mults 1")
+for p in procs: p.wait()
+!tail -n 8 /kaggle/working/runs/full/log_gpu0.txt; echo ------; tail -n 8 /kaggle/working/runs/full/log_gpu1.txt
+""")
+code("""
+!python mu_experiment.py --preset full --out /kaggle/working/runs/full --stage toretrain_report --seeds 0 1 2 --lr_mults 1
+from IPython.display import Markdown
+Markdown(open(f"{OUT}/toretrain_results.md", encoding="utf-8").read())
+""")
+
+md("## 12. Nén kết quả để tải về\nTạo `/kaggle/working/results_bundle.zip` gồm `results.md`, `results_all.csv`, `tune_results.md/csv`, `toretrain_results.md/csv`, `gap_vs_step.png`, các `premise.json`, `results_*.json`, `traj_*.npz`, `oracle_mu.npy` và log (bỏ qua file checkpoint `.pt` cho nhẹ). Bấm **Save Version** để file nằm trong tab Output.")
 code("""
 import zipfile
 with zipfile.ZipFile("/kaggle/working/results_bundle.zip", "w", zipfile.ZIP_DEFLATED) as z:

@@ -237,9 +237,10 @@ def saliency_mask(model, data, F_idx, bs=128):
 
 
 def run_unlearn(method, model0, lr, steps, data, sp, snapfn, seed, bs=128, snap_every=SNAP_EVERY,
-                final_only=False, early=None):
+                final_only=False, early=None, stop_fn=None):
     """steps = max steps. early = dict(LF_pre, lam, q): stop for real when J-online fires
-    (J has dropped below J(0) and did not improve for q consecutive snapshots)."""
+    (J has dropped below J(0) and did not improve for q consecutive snapshots).
+    stop_fn(snapshot) -> bool: generic stop test called after every snapshot (used by stage toretrain)."""
     dev = data.device
     g = torch.Generator(device="cpu").manual_seed(seed)
     model = copy.deepcopy(model0)
@@ -296,6 +297,9 @@ def run_unlearn(method, model0, lr, steps, data, sp, snapfn, seed, bs=128, snap_
         scaler.update()
         if not final_only and step % snap_every == 0:
             snaps.append(snapfn(model))
+            if stop_fn is not None and stop_fn(snaps[-1]):
+                stopped = step
+                break
             if early is not None:
                 Jk = Jf(snaps[-1])
                 below = below or Jk < J0
@@ -585,6 +589,50 @@ def run_seed(seed, cfg, data, args, log):
     if args.stage == "train":
         return
 
+    if args.stage == "toretrain":
+        # Keep unlearning (no 300-epoch cap) until the model is as close to RETRAIN as it gets: stop when neither the
+        # smoothed d_F/nu nor the mean accuracy gap (A_F, A_R, A_V; the test set is NOT used) set a new best for
+        # `patience` snapshots, or at --toretrain_max_epochs. Uses retrain -> an oracle diagnostic, not a usable rule.
+        spe = math.ceil(len(sp["F"]) / cfg["bs"])
+        steps = args.toretrain_max_epochs * spe
+        mu, nu, om = orc["mu"], orc["nu"], orc["mean"]
+        for method in args.methods:
+            rp = path(f"results_{method}.json")
+            if not os.path.exists(rp):
+                log(f"[seed {seed}] toretrain {method}: no results_{method}.json (run stage unlearn first), skipped")
+                continue
+            base = json.load(open(rp))["lr"]
+            for mult in args.lr_mults:
+                tag = "" if mult == 1.0 else f"_x{mult:g}"
+                if os.path.exists(path(f"traj_{method}_toretrain{tag}.npz")):
+                    continue
+                st = dict(d=[], bd=float("inf"), bg=float("inf"), since=0)
+
+                def stop_fn(s, st=st):
+                    st["d"].append(float(np.abs(s["ell"] - mu).mean() / nu))
+                    d = float(np.mean(st["d"][-3:]))  # causal 3-point smoothing
+                    g = float(np.mean([abs(float(s[k]) - om[k]) for k in ("A_F", "A_R", "A_V")]))
+                    imp = False
+                    if d < st["bd"] - 1e-9:
+                        st["bd"], imp = d, True
+                    if g < st["bg"] - 1e-9:
+                        st["bg"], imp = g, True
+                    st["since"] = 0 if imp else st["since"] + 1
+                    return st["since"] >= args.patience
+
+                t = time.time()
+                lr = base * mult
+                traj, div, stopped = run_unlearn(method, theta0, lr, steps, data, sp, snapfn, seed, stop_fn=stop_fn)
+                reason = "diverged" if div else "patience" if stopped else "max_epochs"
+                np.savez_compressed(path(f"traj_{method}_toretrain{tag}.npz"),
+                                    **{k: v for k, v in traj.items() if k != "probF"})
+                json.dump(dict(lr=lr, mult=mult, base_lr=base, diverged=bool(div), stopped_step=stopped, reason=reason,
+                               max_epochs=args.toretrain_max_epochs, patience=args.patience, spe=spe),
+                          open(path(f"toretrain_{method}{tag}.json"), "w"))
+                log(f"[seed {seed}] toretrain {method} lr={lr:g} (x{mult:g}) ran {(len(traj['L_F']) - 1) * SNAP_EVERY / spe:g} "
+                    f"epochs ({reason}) in {time.time() - t:.0f}s")
+        return
+
     # Unlearning
     for method in args.methods:
         rp = path(f"results_{method}.json")
@@ -729,6 +777,86 @@ def aggregate(args, cfg):
     print(txt)
 
 
+# ----------------------------------------------------------------------------- toretrain: best epoch vs retrain
+# Stage `toretrain` (GPU) keeps unlearning past the 300-epoch cap until the model is as close to RETRAIN as it gets
+# (patience on d_F/nu and the A_F/A_R/A_V gap), and `toretrain_report` (CPU) reads off the epoch of the minimum gap for
+# several targets and compares it with the epoch chosen by J. Retrain is used => oracle diagnostic, not a stopping rule.
+# Epoch = step / ceil(|F| / batch size); snapshots are every SNAP_EVERY steps.
+def _best_epochs(p, spe):
+    names = TUNE_KEYS + ["dF_nu"]
+    out = {}
+    for i, n in enumerate(names):
+        k = int(np.argmin(smooth3(p["G"][:, i])))
+        out[n] = (k * SNAP_EVERY / spe, float(p["G"][k, i]), k)
+    k = int(np.argmin(smooth3(p["score"])))
+    out["score7"] = (k * SNAP_EVERY / spe, float(p["score"][k]), k)
+    J = p["LR"] + np.abs(p["LF"] - p["LFpre"])
+    for name, k in (("J_argmin_l1", int(np.argmin(J))), ("J_online_l1_q10", j_online(J, 10))):
+        out[name] = (k * SNAP_EVERY / spe, float(p["score"][k]), k)
+    out["epoch0_dF_nu"] = (0.0, float(p["G"][0, -1]), 0)
+    return out
+
+
+def toretrain_report(args, cfg):
+    seeds = [s for s in cfg["seeds"] if os.path.isdir(os.path.join(args.out, f"seed{s}"))]
+    spe = math.ceil(cfg["n_F"] / cfg["bs"])
+    rng_ = lambda v: f"{np.median(v):.1f} [{np.min(v):.1f},{np.max(v):.1f}]"
+    rows, lines = [], ["# Epoch at which the model is closest to RETRAIN (unlearning continued until no more improvement)", "",
+                       f"1 epoch = {spe} steps (one pass over F); snapshot every {SNAP_EVERY / spe:g} epochs. The run continues "
+                       f"until neither the smoothed d_F/nu nor the mean |A_F, A_R, A_V gap| improves for {args.patience} "
+                       f"snapshots, or until {args.toretrain_max_epochs} epochs. Best epoch = argmin over the trajectory of "
+                       "the 3-point smoothed gap to retrain. This uses retrain: it is a diagnostic / upper bound, not a "
+                       "stopping rule. The test set (A_T, L_T) is not used to stop the run. "
+                       "`score7` = mean percentile rank over the gaps of L_R, L_F, L_V, A_R, A_F, A_V and d_F/nu. "
+                       "'at end' = number of seeds whose best epoch is in the last 2 snapshots of the run "
+                       "(the minimum was not reached, so the true best epoch is >= the value shown). Cells are "
+                       "median [min,max] over seeds.", ""]
+    for method in args.methods:
+        lines += [f"## Method: {method}", "",
+                  "| lr x | lr | ran epochs | stop reason | best epoch d_F/nu | d_F/nu at best | d_F/nu at epoch 0 | "
+                  "best epoch score7 | best epoch A_F | at end | J-argmin epoch | J-argmin minus best (d_F/nu) | "
+                  "J-online epoch | J-online minus best (d_F/nu) |", "|---" * 14 + "|"]
+        for mult in args.lr_mults:
+            tag = "" if mult == 1.0 else f"_x{mult:g}"
+            per, infos, used = [], [], []
+            for s in seeds:
+                p = _tune_load(args.out, s, method, f"_toretrain{tag}")
+                ip = os.path.join(args.out, f"seed{s}", f"toretrain_{method}{tag}.json")
+                if p is None or not os.path.exists(ip):
+                    continue
+                info = json.load(open(ip))
+                be = _best_epochs(p, spe)
+                info["ran"] = (p["n"] - 1) * SNAP_EVERY / spe
+                info["end"] = be["dF_nu"][2] >= p["n"] - 3
+                per.append(be)
+                infos.append(info)
+                used.append(s)
+                for tgt, (ep, val, _) in be.items():
+                    rows.append(dict(method=method, seed=s, lr_mult=mult, lr=info["lr"], reason=info["reason"],
+                                     ran_epochs=info["ran"], target=tgt, best_epoch=ep, value=val))
+            if not per:
+                continue
+            ep = lambda t: [b[t][0] for b in per]
+            reasons = {}
+            for i in infos:
+                reasons[i["reason"]] = reasons.get(i["reason"], 0) + 1
+            lines.append(
+                f"| x{mult:g} | {np.median([i['lr'] for i in infos]):.3g} | {rng_([i['ran'] for i in infos])} | "
+                + ", ".join(f"{k} {v}" for k, v in reasons.items()) + f" | {rng_(ep('dF_nu'))} | "
+                f"{np.median([b['dF_nu'][1] for b in per]):.2f} | {np.median([b['epoch0_dF_nu'][1] for b in per]):.2f} | "
+                f"{rng_(ep('score7'))} | {rng_(ep('A_F'))} | {sum(i['end'] for i in infos)}/{len(infos)} | "
+                f"{rng_(ep('J_argmin_l1'))} | {rng_([b['J_argmin_l1'][0] - b['dF_nu'][0] for b in per])} | "
+                f"{rng_(ep('J_online_l1_q10'))} | {rng_([b['J_online_l1_q10'][0] - b['dF_nu'][0] for b in per])} |")
+        lines.append("")
+    open(os.path.join(args.out, "toretrain_results.md"), "w", encoding="utf-8").write("\n".join(lines))
+    if rows:
+        with open(os.path.join(args.out, "toretrain_results.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    print("\n".join(lines))
+
+
 # ----------------------------------------------------------------------------- tune J (lambda, q) with Optuna
 # Works only on saved trajectories (traj_*.npz, premise.json, oracle_mu.npy): CPU, no GPU, no re-unlearning.
 # Score of a snapshot k = mean over 7 metrics (gaps to retrain of L_R, L_F, L_V, A_R, A_F, A_V and d_F/nu) of its
@@ -742,10 +870,10 @@ TUNE_KEYS = ["L_R", "L_F", "L_V", "L_T", "A_R", "A_F", "A_V", "A_T"]
 TUNE_HELDOUT = {"L_T", "A_T"}  # test-set metrics: reported, never optimised
 
 
-def _tune_load(out, seed, method):
+def _tune_load(out, seed, method, tag=""):
     from scipy.stats import rankdata
     d = os.path.join(out, f"seed{seed}")
-    tp, pp, mp = (os.path.join(d, n) for n in (f"traj_{method}.npz", "premise.json", "oracle_mu.npy"))
+    tp, pp, mp = (os.path.join(d, n) for n in (f"traj_{method}{tag}.npz", "premise.json", "oracle_mu.npy"))
     if not all(os.path.exists(p) for p in (tp, pp, mp)):
         return None
     t, pr, mu = np.load(tp), json.load(open(pp)), np.load(mp)
@@ -854,7 +982,14 @@ def main():
     ap.add_argument("--preset", default="smoke", choices=list(PRESETS))
     ap.add_argument("--out", default=None)
     ap.add_argument("--data", default="data")
-    ap.add_argument("--stage", default="all", choices=["all", "train", "unlearn", "aggregate", "tune"])
+    ap.add_argument("--stage", default="all",
+                    choices=["all", "train", "unlearn", "aggregate", "tune", "toretrain", "toretrain_report"])
+    ap.add_argument("--lr_mults", type=float, nargs="*", default=[1.0],
+                    help="lr multipliers (of the Optuna lr) for --stage toretrain / toretrain_report")
+    ap.add_argument("--toretrain_max_epochs", type=int, default=1000,
+                    help="--stage toretrain: hard cap on unlearning epochs (1 epoch = 1 pass over F)")
+    ap.add_argument("--patience", type=int, default=30,
+                    help="--stage toretrain: stop after this many snapshots without a new best gap to retrain")
     ap.add_argument("--tune_trials", type=int, default=100, help="Optuna trials for --stage tune (J lambda, q)")
     ap.add_argument("--seeds", type=int, nargs="*")
     ap.add_argument("--methods", nargs="*", default=["ga", "ft", "salun", "scrub"])
@@ -881,6 +1016,8 @@ def main():
         return aggregate(args, cfg)
     if args.stage == "tune":
         return tune(args, cfg)
+    if args.stage == "toretrain_report":
+        return toretrain_report(args, cfg)
     dev = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
     logf = open(os.path.join(args.out, f"log_gpu{args.gpu}.txt"), "a", encoding="utf-8")
 
