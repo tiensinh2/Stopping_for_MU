@@ -183,7 +183,21 @@ for a in ax: a.set_xlabel("step")
 plt.tight_layout(); plt.show()
 """)
 
-md("## 10. Nén kết quả để tải về\nTạo `/kaggle/working/results_bundle.zip` gồm `results.md`, `results_all.csv`, `gap_vs_step.png`, các `premise.json`, `results_*.json`, `traj_*.npz`, `oracle_mu.npy` và log (bỏ qua file checkpoint `.pt` cho nhẹ). Bấm **Save Version** để file nằm trong tab Output.")
+md("""## 10. Tune tham số của luật J bằng Optuna (λ, q)
+λ (của J-argmin và J-online) và q (của J-online) là tham số của luật dừng nên được phép chỉnh. Cell này chỉ đọc `traj_*.npz`, `premise.json`, `oracle_mu.npy` đã lưu: chạy trên CPU, vài phút, không unlearn lại.
+
+- Mục tiêu: điểm dừng có **mọi chỉ số gần retrain** (8 gap loss/accuracy + d_F/ν). Điểm của một snapshot = trung bình thứ hạng phần trăm của nó trong chính quỹ đạo đó (0 = tốt nhất), nên không phụ thuộc thang đo.
+- **Leave-one-seed-out**: tham số tune trên các seed còn lại rồi áp lên seed bị giữ ra, nên số báo cáo không bị fit vào chính seed đang đo.
+- Kết quả: `tune_results.md`, `tune_results.csv`, kèm λ, q tune trên cả 3 seed (dùng cho lần chạy mới).""")
+code("""
+!python mu_experiment.py --preset full --out /kaggle/working/runs/full --stage tune --seeds 0 1 2 --tune_trials 100
+""")
+code("""
+from IPython.display import Markdown
+Markdown(open(f"{OUT}/tune_results.md", encoding="utf-8").read())
+""")
+
+md("## 11. Nén kết quả để tải về\nTạo `/kaggle/working/results_bundle.zip` gồm `results.md`, `results_all.csv`, `tune_results.md/csv`, `gap_vs_step.png`, các `premise.json`, `results_*.json`, `traj_*.npz`, `oracle_mu.npy` và log (bỏ qua file checkpoint `.pt` cho nhẹ). Bấm **Save Version** để file nằm trong tab Output.")
 code("""
 import zipfile
 with zipfile.ZipFile("/kaggle/working/results_bundle.zip", "w", zipfile.ZIP_DEFLATED) as z:

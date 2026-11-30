@@ -729,13 +729,128 @@ def aggregate(args, cfg):
     print(txt)
 
 
+# ----------------------------------------------------------------------------- tune J (lambda, q) with Optuna
+# Works only on saved trajectories (traj_*.npz, premise.json, oracle_mu.npy): CPU, no GPU, no re-unlearning.
+# Score of a snapshot k = mean over 9 metrics (8 loss/acc gaps to retrain + d_F/nu) of its percentile rank among the
+# snapshots of the same trajectory (0 = best snapshot of the trajectory on every metric). Scale-free, in [0, 1].
+# The J parameters are tuned on the OTHER seeds and applied to the held-out seed (leave-one-seed-out), so the
+# reported numbers are not fitted to the seed they are measured on. The tuning uses retrain only on tuning seeds;
+# the tuned rule itself needs no retrain when applied to a new run.
+TUNE_KEYS = ["L_R", "L_F", "L_V", "L_T", "A_R", "A_F", "A_V", "A_T"]
+
+
+def _tune_load(out, seed, method):
+    from scipy.stats import rankdata
+    d = os.path.join(out, f"seed{seed}")
+    tp, pp, mp = (os.path.join(d, n) for n in (f"traj_{method}.npz", "premise.json", "oracle_mu.npy"))
+    if not all(os.path.exists(p) for p in (tp, pp, mp)):
+        return None
+    t, pr, mu = np.load(tp), json.load(open(pp)), np.load(mp)
+    if "oracle_mean" not in pr:
+        return None
+    G = np.stack([np.abs(t[k] - pr["oracle_mean"][k]) for k in TUNE_KEYS]
+                 + [np.abs(t["ell"] - mu).mean(1) / pr["nu"]], 1)  # (n, 9); last column = d_F/nu
+    n = len(G)
+    P = (rankdata(G, axis=0) - 1) / max(n - 1, 1)
+    return dict(n=n, LR=t["L_R"], LF=t["L_F"], LV=t["L_V"], LFpre=pr["LF_pre"], G=G, score=P.mean(1))
+
+
+def _k_of(rule, p, lam=1.0, q=10):
+    n = p["n"]
+    if rule == "none":
+        return 0
+    if rule.startswith("K"):
+        return min(int(rule[1:]) // SNAP_EVERY, n - 1)
+    if rule == "heldout":
+        held = np.where(p["LF"] >= p["LV"])[0]
+        return int(held[0]) if len(held) else n - 1
+    J = p["LR"] + lam * np.abs(p["LF"] - p["LFpre"])
+    return int(np.argmin(J)) if rule == "Jargmin" else j_online(J, q)
+
+
+def _optuna_J(rule, ps, trials, seed):
+    """Minimise the mean score over the tuning trajectories ps. Params: lam (log 1e-2..1e2), q (1..30, online only)."""
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+    def obj(trial):
+        lam = trial.suggest_float("lam", 1e-2, 1e2, log=True)
+        q = trial.suggest_int("q", 1, 30) if rule == "Jonline" else 10
+        return float(np.mean([p["score"][_k_of(rule, p, lam, q)] for p in ps]))
+
+    study = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=seed))
+    study.enqueue_trial({"lam": 1.0, **({"q": 10} if rule == "Jonline" else {})})  # start from the default rule
+    study.optimize(obj, n_trials=trials)
+    return study.best_params
+
+
+def tune(args, cfg):
+    seeds = [s for s in cfg["seeds"] if os.path.isdir(os.path.join(args.out, f"seed{s}"))]
+    fixed = ["none"] + [f"K{K}" for K in cfg["fixed_K"]] + ["heldout"]
+    names = TUNE_KEYS + ["dF_nu"]
+    rows, lines = [], ["# Tune J (lambda, q) with Optuna, leave-one-seed-out", "",
+                       f"Optuna TPE, {args.tune_trials} trials per fit. score = mean percentile rank (0 best) of the chosen "
+                       "snapshot over 9 metrics (8 loss/acc gaps to retrain + d_F/nu), within its own trajectory. "
+                       "Each seed is scored with parameters tuned on the other seeds only.", ""]
+    for method in args.methods:
+        P = {s: _tune_load(args.out, s, method) for s in seeds}
+        P = {s: p for s, p in P.items() if p is not None}
+        if len(P) < 2:
+            lines += [f"## {method}: need >= 2 seeds with traj/premise/oracle_mu.npy (found {len(P)}), skipped", ""]
+            continue
+        fold = {}
+        for s in P:
+            tr = [P[x] for x in P if x != s]
+            fold[s] = dict(Jargmin=_optuna_J("Jargmin", tr, args.tune_trials, s),
+                           Jonline=_optuna_J("Jonline", tr, args.tune_trials, s))
+            p = P[s]
+            ks = {r: _k_of(r, p) for r in fixed}
+            ks["J_l1 (default)"] = _k_of("Jargmin", p, 1.0)
+            ks["Jonline_l1_q10 (default)"] = _k_of("Jonline", p, 1.0, 10)
+            ks["J_tuned"] = _k_of("Jargmin", p, fold[s]["Jargmin"]["lam"])
+            ks["Jonline_tuned"] = _k_of("Jonline", p, fold[s]["Jonline"]["lam"], fold[s]["Jonline"]["q"])
+            ks["best_snapshot (uses retrain, bound)"] = int(np.argmin(p["score"]))
+            for r, k in ks.items():
+                g = p["G"][k]
+                rows.append(dict(method=method, heldout_seed=s, rule=r, k=k * SNAP_EVERY, score=float(p["score"][k]),
+                                 gapavg=float(np.mean(g[4:8])), dAT=float(g[7]),
+                                 **{"gap_" + n: float(v) for n, v in zip(names, g)}))
+        allp = list(P.values())
+        full = dict(Jargmin=_optuna_J("Jargmin", allp, args.tune_trials, 99),
+                    Jonline=_optuna_J("Jonline", allp, args.tune_trials, 99))
+        lines += [f"## Method: {method} (held-out seeds {list(P)})", "",
+                  "median over held-out seeds; gaps are abs distance to retrain (dF_nu in units of nu)", "",
+                  "| rule | k_hat | score | " + " | ".join(names) + " | gapavg |", "|---" * (len(names) + 4) + "|"]
+        mrows = [r for r in rows if r["method"] == method]
+        for rule in dict.fromkeys(r["rule"] for r in mrows):
+            rr = [r for r in mrows if r["rule"] == rule]
+            lines.append(f"| {rule} | " + " | ".join(
+                [f"{np.median([r['k'] for r in rr]):.0f}", f"{np.median([r['score'] for r in rr]):.3f}"]
+                + [f"{np.median([r['gap_' + n] for r in rr]):.3f}" for n in names]
+                + [f"{np.median([r['gapavg'] for r in rr]):.2f}"]) + " |")
+        lines += ["", "Parameters chosen per fold (tuned on the other seeds):", "",
+                  "| held-out seed | J-argmin lambda | J-online lambda | J-online q |", "|---|---|---|---|"]
+        for s, f in fold.items():
+            lines.append(f"| {s} | {f['Jargmin']['lam']:.3g} | {f['Jonline']['lam']:.3g} | {f['Jonline']['q']} |")
+        lines += ["", f"Tuned on all seeds (for a new run): J-argmin lambda = {full['Jargmin']['lam']:.3g}; "
+                  f"J-online lambda = {full['Jonline']['lam']:.3g}, q = {full['Jonline']['q']}", ""]
+    open(os.path.join(args.out, "tune_results.md"), "w", encoding="utf-8").write("\n".join(lines))
+    if rows:
+        with open(os.path.join(args.out, "tune_results.csv"), "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    print("\n".join(lines))
+
+
 # ----------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--preset", default="smoke", choices=list(PRESETS))
     ap.add_argument("--out", default=None)
     ap.add_argument("--data", default="data")
-    ap.add_argument("--stage", default="all", choices=["all", "train", "unlearn", "aggregate"])
+    ap.add_argument("--stage", default="all", choices=["all", "train", "unlearn", "aggregate", "tune"])
+    ap.add_argument("--tune_trials", type=int, default=100, help="Optuna trials for --stage tune (J lambda, q)")
     ap.add_argument("--seeds", type=int, nargs="*")
     ap.add_argument("--methods", nargs="*", default=["ga", "ft", "salun", "scrub"])
     ap.add_argument("--force", action="store_true")
@@ -759,6 +874,8 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     if args.stage == "aggregate":
         return aggregate(args, cfg)
+    if args.stage == "tune":
+        return tune(args, cfg)
     dev = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
     logf = open(os.path.join(args.out, f"log_gpu{args.gpu}.txt"), "a", encoding="utf-8")
 
