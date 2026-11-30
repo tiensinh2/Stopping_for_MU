@@ -573,7 +573,7 @@ def run_seed(seed, cfg, data, args, log):
                    dLF_pre_nu=abs(LF_pre - orc["mean"]["L_F"]) / orc["nu"],
                    LF_pre=LF_pre, LF_oracle=orc["mean"]["L_F"], A_T_pre=float(pre["A_T"][0]),
                    A_T_oracle=orc["mean"]["A_T"], F_learned=bool(f_learned),
-                   LF_theta0=s0["L_F"], A_T_theta0=s0["A_T"], oracle_mia=orc["mia"])
+                   LF_theta0=s0["L_F"], A_T_theta0=s0["A_T"], oracle_mia=orc["mia"], oracle_mean=orc["mean"])
     json.dump(premise, open(path("premise.json"), "w"), indent=1)
     log(f"[seed {seed}] PREMISE d_pre/nu = {premise['d_pre_nu']:.2f} (<=5 ok, >10 reject); "
         f"|L_F^pre - L_F oracle|/nu = {premise['dLF_pre_nu']:.2f}")
@@ -667,6 +667,19 @@ def aggregate(args, cfg):
                 cells = [f"{np.median([r['mia'][k] for r in rows]):.3f} / {np.median([r['mia_gap'][k] for r in rows]):.3f}"
                          for k, _ in cols]
                 lines.append(f"| {rule} | " + " | ".join(cells) + f" | {np.median([r['mia']['js_F'] for r in rows]):.3f} |")
+        gkeys = ["L_R", "L_F", "L_V", "L_T", "A_R", "A_F", "A_V", "A_T"]
+        lines += ["", f"Gap to RETRAIN (oracle = mean of {cfg['n_oracle']} models fine-tuned from theta_pre on R2 only), "
+                  f"method {method}: median abs gap over seeds; loss in nats, A_* in accuracy points", "",
+                  "| rule | " + " | ".join(gkeys) + " |", "|---" * (len(gkeys) + 1) + "|"]
+        if all("oracle_mean" in prem[s] for s in R):
+            lines.append("| **retrain (absolute value)** | " + " | ".join(
+                f"{np.median([prem[s]['oracle_mean'][k] for s in R]):.3f}" if k[0] == "L" else
+                f"{np.median([prem[s]['oracle_mean'][k] for s in R]):.2f}" for k in gkeys) + " |")
+        for rule in rules_order:
+            rows = [R[s]["rules"][rule] for s in R]
+            lines.append(f"| {rule} | " + " | ".join(
+                f"{np.median([r['gaps'][k] for r in rows]):.3f}" if k[0] == "L" else
+                f"{np.median([r['gaps'][k] for r in rows]):.2f}" for k in gkeys) + " |")
         lines += ["", f"Sensitivity to lambda (J-argmin), method {method}:", "",
                   "| lambda | k_hat | d_F/nu | regret | abs(dA_T) |", "|---|---|---|---|---|"]
         for lam in LAMBDAS:
