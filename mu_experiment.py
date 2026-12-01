@@ -791,7 +791,7 @@ def _best_epochs(p, spe, lam=1.0, q=10):
         k = int(np.argmin(smooth3(p["G"][:, i])))
         out[n] = (k * SNAP_EVERY / spe, float(p["G"][k, i]), k)
     k = int(np.argmin(smooth3(p["score"])))
-    out["score7"] = (k * SNAP_EVERY / spe, float(p["score"][k]), k)
+    out["score5"] = (k * SNAP_EVERY / spe, float(p["score"][k]), k)
     J = p["LR"] + lam * np.abs(p["LF"] - p["LFpre"])
     for name, k in (("J_argmin", int(np.argmin(J))), ("J_online", j_online(J, q))):
         out[name] = (k * SNAP_EVERY / spe, float(p["score"][k]), k)
@@ -813,7 +813,7 @@ def _metric_table(pl, spe, lam, label):
             e0.append(A[0]); eb.append(kb * SNAP_EVERY / spe); gb.append(A[kb])
             ej.append(kj * SNAP_EVERY / spe); gj.append(A[kj]); dj.append((kj - kb) * SNAP_EVERY / spe)
         m = lambda v, f="{:.3f}": f.format(np.median(v))
-        rows.append(f"| {n}{' (test, not used to stop)' if n in TUNE_HELDOUT else ''} | {m(e0)} | {m(eb, '{:.1f}')} | "
+        rows.append(f"| {n}{' (held-out, not used to stop)' if n in TUNE_HELDOUT else ''} | {m(e0)} | {m(eb, '{:.1f}')} | "
                     f"{m(gb)} | {m(ej, '{:.1f}')} | {m(gj)} | {m(dj, '{:+.1f}')} |")
     return ([f"Per-metric view, {label} (J lambda = {lam:g}); median over seeds, gaps are |value - retrain|, "
              "loss in nats, A_* in accuracy points, MIA metrics in their own units. 'gap at epoch 0' = BEFORE unlearning "
@@ -832,7 +832,7 @@ def toretrain_report(args, cfg):
                        f"snapshots, or until {args.toretrain_max_epochs} epochs. Best epoch = argmin over the trajectory of "
                        "the 3-point smoothed gap to retrain. This uses retrain: it is a diagnostic / upper bound, not a "
                        "stopping rule. The test set (A_T, L_T) is not used to stop the run. "
-                       "`score7` = mean percentile rank over the gaps of L_R, L_F, L_V, A_R, A_F, A_V and d_F/nu. "
+                       "`score5` = mean percentile rank over the gaps of L_R, L_F, A_R, A_F and d_F/nu. "
                        "'at end' = number of seeds whose best epoch is in the last 2 snapshots of the run "
                        "(the minimum was not reached, so the true best epoch is >= the value shown). Cells are "
                        "median [min,max] over seeds.", ""]
@@ -840,7 +840,7 @@ def toretrain_report(args, cfg):
         lam = _lam_for(args, method)
         lines += [f"## Method: {method} (J lambda = {lam:g})", "",
                   "| lr x | lr | ran epochs | stop reason | best epoch d_F/nu | d_F/nu at best | d_F/nu at epoch 0 | "
-                  "best epoch score7 | best epoch A_F | at end | J-argmin epoch | J-argmin minus best (d_F/nu) | "
+                  "best epoch score5 | best epoch A_F | at end | J-argmin epoch | J-argmin minus best (d_F/nu) | "
                   "J-online epoch | J-online minus best (d_F/nu) |", "|---" * 14 + "|"]
         extra = []
         for mult in args.lr_mults:
@@ -872,7 +872,7 @@ def toretrain_report(args, cfg):
                 f"| x{mult:g} | {np.median([i['lr'] for i in infos]):.3g} | {rng_([i['ran'] for i in infos])} | "
                 + ", ".join(f"{k} {v}" for k, v in reasons.items()) + f" | {rng_(ep('dF_nu'))} | "
                 f"{np.median([b['dF_nu'][1] for b in per]):.2f} | {np.median([b['epoch0_dF_nu'][1] for b in per]):.2f} | "
-                f"{rng_(ep('score7'))} | {rng_(ep('A_F'))} | {sum(i['end'] for i in infos)}/{len(infos)} | "
+                f"{rng_(ep('score5'))} | {rng_(ep('A_F'))} | {sum(i['end'] for i in infos)}/{len(infos)} | "
                 f"{rng_(ep('J_argmin'))} | {rng_([b['J_argmin'][0] - b['dF_nu'][0] for b in per])} | "
                 f"{rng_(ep('J_online'))} | {rng_([b['J_online'][0] - b['dF_nu'][0] for b in per])} |")
             extra += _metric_table(pl, spe, lam, f"{method}, lr x{mult:g}")
@@ -888,10 +888,11 @@ def toretrain_report(args, cfg):
 
 # ----------------------------------------------------------------------------- tune J (lambda, q) with Optuna
 # Works only on saved trajectories (traj_*.npz, premise.json, oracle_mu.npy): CPU, no GPU, no re-unlearning.
-# Score of a snapshot k = mean over 7 metrics (gaps to retrain of L_R, L_F, L_V, A_R, A_F, A_V and d_F/nu) of its
+# Score of a snapshot k = mean over 5 metrics (gaps to retrain of L_R, L_F, A_R, A_F and d_F/nu) of its
 # percentile rank among the snapshots of the same trajectory (0 = best). Scale-free, in [0, 1].
-# The test set T (L_T, A_T) is NOT in the objective: T is the same in every seed, so leave-one-seed-out cannot
-# protect it. L_T / A_T gaps are only reported (held-out).
+# The validation (L_V, A_V) and test (L_T, A_T) metrics are NOT in the objective: T is the same in every seed, so
+# leave-one-seed-out cannot protect it, and V is dropped to cut the weight of the retain/generalisation group.
+# Their gaps are only reported (held-out).
 # The J parameters are tuned on the OTHER seeds and applied to the held-out seed (leave-one-seed-out), so the
 # reported numbers are not fitted to the seed they are measured on. The tuning uses retrain only on tuning seeds;
 # the tuned rule itself needs no retrain when applied to a new run.
@@ -899,7 +900,7 @@ TUNE_KEYS = ["L_R", "L_F", "L_V", "L_T", "A_R", "A_F", "A_V", "A_T"]
 # MIA gaps to retrain (need oracle_refs.npz). They use T (entT, lossT), so like L_T / A_T they are only reported. JS_F is
 # not here: probF is not stored in traj_*.npz.
 MIA_KEYS = ["mia_eff", "loss_auc", "rmia_auc", "rmia_tpr"]
-TUNE_HELDOUT = {"L_T", "A_T"} | set(MIA_KEYS)  # test-set metrics: reported, never optimised
+TUNE_HELDOUT = {"L_V", "A_V", "L_T", "A_T"} | set(MIA_KEYS)  # validation/test metrics: reported, never optimised
 
 
 def _lam_for(args, method):
@@ -974,8 +975,8 @@ def tune(args, cfg):
     names = TUNE_KEYS + ["dF_nu"]
     rows, lines = [], ["# Tune J (lambda, q) with Optuna, leave-one-seed-out", "",
                        f"Optuna TPE, {args.tune_trials} trials per fit. score = mean percentile rank (0 best) of the chosen "
-                       "snapshot over 7 metrics (gaps to retrain of L_R, L_F, L_V, A_R, A_F, A_V and d_F/nu), within its own "
-                       "trajectory. L_T and A_T (test set) are NOT optimised: they are held-out columns. "
+                       "snapshot over 5 metrics (gaps to retrain of L_R, L_F, A_R, A_F and d_F/nu), within its own "
+                       "trajectory. L_V, A_V (validation) and L_T, A_T (test) are NOT optimised: they are held-out columns. "
                        "Each seed is scored with parameters tuned on the other seeds only.", ""]
     tpath = os.path.join(args.out, "tune_params.json")
     tparams = json.load(open(tpath)) if os.path.exists(tpath) else {}
