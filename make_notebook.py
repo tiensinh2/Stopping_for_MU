@@ -223,6 +223,27 @@ from IPython.display import Markdown
 Markdown(open(f"{OUT}/toretrain_results.md", encoding="utf-8").read())
 """)
 
+md("""## 11b. Thử lr khác cho ga, salun, ft
+Trong lần chạy (12), ở epoch 25 (K100) ga và salun vẫn chưa quên gì (A_F gap 6,37 như trước unlearn), nhưng tới epoch 75 (K300) đã lệch A_R 2,9 (ga) và 1,7 (salun). Nghĩa là quỹ đạo đi từ "chưa đổi" sang "đã hỏng R" trong chừng 50 epoch, nên J có rất ít điểm ở giữa để chọn. lr hiện là lr **lớn nhất** thỏa L_V sau 200 bước ≤ 1.2·L_V(0), tức sát mép chịu được.
+- **ga, salun:** lr × 0.3 và × 0.1, để đoạn chuyển tiếp dài ra và có nhiều snapshot hơn. `--patience 60` (60 snapshot = 150 epoch, gấp đôi mặc định) để không dừng sớm khi đoạn gần như phẳng dài thêm.
+- **ft:** lr × 1.5 và × 2.
+- Dùng cơ chế `--lr_mults` của bước toretrain: quỹ đạo lưu ở `traj_<method>_toretrain_x<hệ số>.npz`, **không ghi đè** kết quả hệ số 1.
+- Báo cáo đặt λ = 1 (`--lam`), in epoch J-argmin so với epoch gần retrain nhất cho từng lr.
+Chạy trên GPU, vài chục phút.""")
+code("""
+procs = launch("toretrain", "toretrain_lr_a", extra="--methods ga salun --lr_mults 0.3 0.1 --patience 60")
+for p in procs: p.wait()
+procs = launch("toretrain", "toretrain_lr_b", extra="--methods ft --lr_mults 1.5 2")
+for p in procs: p.wait()
+!tail -n 12 /kaggle/working/runs/full/log_gpu0.txt; echo ------; tail -n 12 /kaggle/working/runs/full/log_gpu1.txt
+""")
+code("""
+!python mu_experiment.py --preset full --out /kaggle/working/runs/full --stage toretrain_report --seeds 0 1 2 --methods ga salun ft --lr_mults 1 0.3 0.1 1.5 2 --lam ga=1 salun=1 ft=1
+from IPython.display import Markdown
+Markdown(open(f"{OUT}/toretrain_results.md", encoding="utf-8").read())
+""")
+
+
 md("## 12. Nén kết quả để tải về\nTạo `/kaggle/working/results_bundle.zip` gồm `results.md`, `results_all.csv`, `tune_results.md/csv`, `toretrain_results.md/csv`, `gap_vs_step.png`, các `premise.json`, `results_*.json`, `traj_*.npz`, `oracle_mu.npy` và log (bỏ qua file checkpoint `.pt` cho nhẹ). Bấm **Save Version** để file nằm trong tab Output.")
 code("""
 import zipfile
