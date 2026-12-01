@@ -792,6 +792,12 @@ def _best_epochs(p, spe, lam=1.0, q=10):
         out[n] = (k * SNAP_EVERY / spe, float(p["G"][k, i]), k)
     k = int(np.argmin(smooth3(p["score"])))
     out["score5"] = (k * SNAP_EVERY / spe, float(p["score"][k]), k)
+    if p["M"] is not None:  # forget group only: mean percentile rank of the gaps of A_F, mia_eff, loss_auc, rmia_auc, rmia_tpr
+        from scipy.stats import rankdata
+        F = np.column_stack([p["G"][:, TUNE_KEYS.index("A_F")], p["M"]])
+        sf = ((rankdata(F, axis=0) - 1) / max(len(F) - 1, 1)).mean(1)
+        k = int(np.argmin(smooth3(sf)))
+        out["forget5"] = (k * SNAP_EVERY / spe, float(sf[k]), k)
     J = p["LR"] + lam * np.abs(p["LF"] - p["LFpre"])
     for name, k in (("J_argmin", int(np.argmin(J))), ("J_online", j_online(J, q))):
         out[name] = (k * SNAP_EVERY / spe, float(p["score"][k]), k)
@@ -833,6 +839,8 @@ def toretrain_report(args, cfg):
                        "the 3-point smoothed gap to retrain. This uses retrain: it is a diagnostic / upper bound, not a "
                        "stopping rule. The test set (A_T, L_T) is not used to stop the run. "
                        "`score5` = mean percentile rank over the gaps of L_R, L_F, A_R, A_F and d_F/nu. "
+                       "`forget5` = mean percentile rank over the gaps of A_F, mia_eff, loss_auc, rmia_auc and rmia_tpr "
+                       "(forget group only: one epoch for the whole group). "
                        "'at end' = number of seeds whose best epoch is in the last 2 snapshots of the run "
                        "(the minimum was not reached, so the true best epoch is >= the value shown). Cells are "
                        "median [min,max] over seeds.", ""]
@@ -840,8 +848,8 @@ def toretrain_report(args, cfg):
         lam = _lam_for(args, method)
         lines += [f"## Method: {method} (J lambda = {lam:g})", "",
                   "| lr x | lr | ran epochs | stop reason | best epoch d_F/nu | d_F/nu at best | d_F/nu at epoch 0 | "
-                  "best epoch score5 | best epoch A_F | at end | J-argmin epoch | J-argmin minus best (d_F/nu) | "
-                  "J-online epoch | J-online minus best (d_F/nu) |", "|---" * 14 + "|"]
+                  "best epoch score5 | best epoch forget5 | best epoch A_F | at end | J-argmin epoch | "
+                  "J-argmin minus best (d_F/nu) | J-online epoch | J-online minus best (d_F/nu) |", "|---" * 15 + "|"]
         extra = []
         for mult in args.lr_mults:
             tag = "" if mult == 1.0 else f"_x{mult:g}"
@@ -872,7 +880,8 @@ def toretrain_report(args, cfg):
                 f"| x{mult:g} | {np.median([i['lr'] for i in infos]):.3g} | {rng_([i['ran'] for i in infos])} | "
                 + ", ".join(f"{k} {v}" for k, v in reasons.items()) + f" | {rng_(ep('dF_nu'))} | "
                 f"{np.median([b['dF_nu'][1] for b in per]):.2f} | {np.median([b['epoch0_dF_nu'][1] for b in per]):.2f} | "
-                f"{rng_(ep('score5'))} | {rng_(ep('A_F'))} | {sum(i['end'] for i in infos)}/{len(infos)} | "
+                f"{rng_(ep('score5'))} | {rng_(ep('forget5')) if 'forget5' in per[0] else 'n/a'} | "
+                f"{rng_(ep('A_F'))} | {sum(i['end'] for i in infos)}/{len(infos)} | "
                 f"{rng_(ep('J_argmin'))} | {rng_([b['J_argmin'][0] - b['dF_nu'][0] for b in per])} | "
                 f"{rng_(ep('J_online'))} | {rng_([b['J_online'][0] - b['dF_nu'][0] for b in per])} |")
             extra += _metric_table(pl, spe, lam, f"{method}, lr x{mult:g}")
