@@ -580,6 +580,8 @@ def run_seed(seed, cfg, data, args, log):
                    A_T_oracle=orc["mean"]["A_T"], F_learned=bool(f_learned),
                    LF_theta0=s0["L_F"], A_T_theta0=s0["A_T"], oracle_mia=orc["mia"], oracle_mean=orc["mean"])
     np.save(path("oracle_mu.npy"), orc["mu"])  # per-sample retrain loss on F, for gap-vs-step plots
+    # per-sample retrain losses on F/T/V: RMIA references, so that tune / toretrain_report can score MIA offline
+    np.savez_compressed(path("oracle_refs.npz"), **{k: np.stack(v) for k, v in orc["refs"].items()})
     json.dump(premise, open(path("premise.json"), "w"), indent=1)
     log(f"[seed {seed}] PREMISE d_pre/nu = {premise['d_pre_nu']:.2f} (<=5 ok, >10 reject); "
         f"|L_F^pre - L_F oracle|/nu = {premise['dLF_pre_nu']:.2f}")
@@ -782,7 +784,7 @@ def aggregate(args, cfg):
 # (patience on d_F/nu and the A_F/A_R/A_V gap), and `toretrain_report` (CPU) reads off the epoch of the minimum gap for
 # several targets and compares it with the epoch chosen by J. Retrain is used => oracle diagnostic, not a stopping rule.
 # Epoch = step / ceil(|F| / batch size); snapshots are every SNAP_EVERY steps.
-def _best_epochs(p, spe):
+def _best_epochs(p, spe, lam=1.0, q=10):
     names = TUNE_KEYS + ["dF_nu"]
     out = {}
     for i, n in enumerate(names):
@@ -790,11 +792,34 @@ def _best_epochs(p, spe):
         out[n] = (k * SNAP_EVERY / spe, float(p["G"][k, i]), k)
     k = int(np.argmin(smooth3(p["score"])))
     out["score7"] = (k * SNAP_EVERY / spe, float(p["score"][k]), k)
-    J = p["LR"] + np.abs(p["LF"] - p["LFpre"])
-    for name, k in (("J_argmin_l1", int(np.argmin(J))), ("J_online_l1_q10", j_online(J, 10))):
+    J = p["LR"] + lam * np.abs(p["LF"] - p["LFpre"])
+    for name, k in (("J_argmin", int(np.argmin(J))), ("J_online", j_online(J, q))):
         out[name] = (k * SNAP_EVERY / spe, float(p["score"][k]), k)
     out["epoch0_dF_nu"] = (0.0, float(p["G"][0, -1]), 0)
     return out
+
+
+def _metric_table(pl, spe, lam, label):
+    """Per-metric view (no d_F/nu): gap to retrain at epoch 0 (before unlearning), at the epoch where that metric is
+    closest to retrain, and at the J-argmin epoch. pl: list of trajectories (one per seed)."""
+    names = TUNE_KEYS + (MIA_KEYS if all(p["M"] is not None for p in pl) else [])
+    rows = []
+    for i, n in enumerate(names):
+        e0, eb, gb, ej, gj, dj = [], [], [], [], [], []
+        for p in pl:
+            A = p["G"][:, i] if i < len(TUNE_KEYS) else p["M"][:, i - len(TUNE_KEYS)]
+            kb = int(np.argmin(smooth3(A)))
+            kj = int(np.argmin(p["LR"] + lam * np.abs(p["LF"] - p["LFpre"])))
+            e0.append(A[0]); eb.append(kb * SNAP_EVERY / spe); gb.append(A[kb])
+            ej.append(kj * SNAP_EVERY / spe); gj.append(A[kj]); dj.append((kj - kb) * SNAP_EVERY / spe)
+        m = lambda v, f="{:.3f}": f.format(np.median(v))
+        rows.append(f"| {n}{' (test, not used to stop)' if n in TUNE_HELDOUT else ''} | {m(e0)} | {m(eb, '{:.1f}')} | "
+                    f"{m(gb)} | {m(ej, '{:.1f}')} | {m(gj)} | {m(dj, '{:+.1f}')} |")
+    return ([f"Per-metric view, {label} (J lambda = {lam:g}); median over seeds, gaps are |value - retrain|, "
+             "loss in nats, A_* in accuracy points, MIA metrics in their own units. 'gap at epoch 0' = BEFORE unlearning "
+             "(theta0, F still learned); 'best epoch' = argmin of the 3-point smoothed gap of that single metric.", "",
+             "| metric | gap at epoch 0 (before) | best epoch | gap at best | J-argmin epoch | gap at J-argmin | "
+             "J-argmin minus best (epochs) |", "|---" * 7 + "|"] + rows + [""])
 
 
 def toretrain_report(args, cfg):
@@ -812,20 +837,23 @@ def toretrain_report(args, cfg):
                        "(the minimum was not reached, so the true best epoch is >= the value shown). Cells are "
                        "median [min,max] over seeds.", ""]
     for method in args.methods:
-        lines += [f"## Method: {method}", "",
+        lam = _lam_for(args, method)
+        lines += [f"## Method: {method} (J lambda = {lam:g})", "",
                   "| lr x | lr | ran epochs | stop reason | best epoch d_F/nu | d_F/nu at best | d_F/nu at epoch 0 | "
                   "best epoch score7 | best epoch A_F | at end | J-argmin epoch | J-argmin minus best (d_F/nu) | "
                   "J-online epoch | J-online minus best (d_F/nu) |", "|---" * 14 + "|"]
+        extra = []
         for mult in args.lr_mults:
             tag = "" if mult == 1.0 else f"_x{mult:g}"
-            per, infos, used = [], [], []
+            per, infos, used, pl = [], [], [], []
             for s in seeds:
-                p = _tune_load(args.out, s, method, f"_toretrain{tag}")
+                p = _tune_load(args.out, s, method, f"_toretrain{tag}", with_mia=True)
                 ip = os.path.join(args.out, f"seed{s}", f"toretrain_{method}{tag}.json")
                 if p is None or not os.path.exists(ip):
                     continue
                 info = json.load(open(ip))
-                be = _best_epochs(p, spe)
+                be = _best_epochs(p, spe, lam)
+                pl.append(p)
                 info["ran"] = (p["n"] - 1) * SNAP_EVERY / spe
                 info["end"] = be["dF_nu"][2] >= p["n"] - 3
                 per.append(be)
@@ -845,9 +873,10 @@ def toretrain_report(args, cfg):
                 + ", ".join(f"{k} {v}" for k, v in reasons.items()) + f" | {rng_(ep('dF_nu'))} | "
                 f"{np.median([b['dF_nu'][1] for b in per]):.2f} | {np.median([b['epoch0_dF_nu'][1] for b in per]):.2f} | "
                 f"{rng_(ep('score7'))} | {rng_(ep('A_F'))} | {sum(i['end'] for i in infos)}/{len(infos)} | "
-                f"{rng_(ep('J_argmin_l1'))} | {rng_([b['J_argmin_l1'][0] - b['dF_nu'][0] for b in per])} | "
-                f"{rng_(ep('J_online_l1_q10'))} | {rng_([b['J_online_l1_q10'][0] - b['dF_nu'][0] for b in per])} |")
-        lines.append("")
+                f"{rng_(ep('J_argmin'))} | {rng_([b['J_argmin'][0] - b['dF_nu'][0] for b in per])} | "
+                f"{rng_(ep('J_online'))} | {rng_([b['J_online'][0] - b['dF_nu'][0] for b in per])} |")
+            extra += _metric_table(pl, spe, lam, f"{method}, lr x{mult:g}")
+        lines += [""] + extra
     open(os.path.join(args.out, "toretrain_results.md"), "w", encoding="utf-8").write("\n".join(lines))
     if rows:
         with open(os.path.join(args.out, "toretrain_results.csv"), "w", newline="", encoding="utf-8") as f:
@@ -867,10 +896,25 @@ def toretrain_report(args, cfg):
 # reported numbers are not fitted to the seed they are measured on. The tuning uses retrain only on tuning seeds;
 # the tuned rule itself needs no retrain when applied to a new run.
 TUNE_KEYS = ["L_R", "L_F", "L_V", "L_T", "A_R", "A_F", "A_V", "A_T"]
-TUNE_HELDOUT = {"L_T", "A_T"}  # test-set metrics: reported, never optimised
+# MIA gaps to retrain (need oracle_refs.npz). They use T (entT, lossT), so like L_T / A_T they are only reported. JS_F is
+# not here: probF is not stored in traj_*.npz.
+MIA_KEYS = ["mia_eff", "loss_auc", "rmia_auc", "rmia_tpr"]
+TUNE_HELDOUT = {"L_T", "A_T"} | set(MIA_KEYS)  # test-set metrics: reported, never optimised
 
 
-def _tune_load(out, seed, method, tag=""):
+def _lam_for(args, method):
+    """lambda of J-argmin for the reports: --lam method=value, else tune_params.json (written by --stage tune), else 1."""
+    for kv in args.lam or []:
+        m, v = kv.split("=")
+        if m == method:
+            return float(v)
+    tp = os.path.join(args.out, "tune_params.json")
+    if os.path.exists(tp):
+        return float(json.load(open(tp)).get(method, {}).get("Jargmin_lam", 1.0))
+    return 1.0
+
+
+def _tune_load(out, seed, method, tag="", with_mia=False):
     from scipy.stats import rankdata
     d = os.path.join(out, f"seed{seed}")
     tp, pp, mp = (os.path.join(d, n) for n in (f"traj_{method}{tag}.npz", "premise.json", "oracle_mu.npy"))
@@ -884,7 +928,15 @@ def _tune_load(out, seed, method, tag=""):
     n = len(G)
     P = (rankdata(G, axis=0) - 1) / max(n - 1, 1)
     cols = [i for i, k in enumerate(TUNE_KEYS + ["dF_nu"]) if k not in TUNE_HELDOUT]
-    return dict(n=n, LR=t["L_R"], LF=t["L_F"], LV=t["L_V"], LFpre=pr["LF_pre"], G=G, score=P[:, cols].mean(1))
+    M = None  # (n, 4) |MIA metric - retrain|, offline from the stored per-sample arrays
+    rp = os.path.join(d, "oracle_refs.npz")
+    need = ("entR", "entF", "entT", "lossT", "lossV", "ell")
+    if with_mia and os.path.exists(rp) and "oracle_mia" in pr and all(k in t for k in need):
+        refs = {k: list(v) for k, v in np.load(rp).items()}
+        M = np.array([[abs(v[k] - pr["oracle_mia"][k]) for k in MIA_KEYS]
+                      for v in (mu_metrics(t["ell"][j], t["lossT"][j], t["lossV"][j], t["entR"][j], t["entF"][j],
+                                           t["entT"][j], refs) for j in range(n))])
+    return dict(n=n, LR=t["L_R"], LF=t["L_F"], LV=t["L_V"], LFpre=pr["LF_pre"], G=G, M=M, score=P[:, cols].mean(1))
 
 
 def _k_of(rule, p, lam=1.0, q=10):
@@ -925,12 +977,15 @@ def tune(args, cfg):
                        "snapshot over 7 metrics (gaps to retrain of L_R, L_F, L_V, A_R, A_F, A_V and d_F/nu), within its own "
                        "trajectory. L_T and A_T (test set) are NOT optimised: they are held-out columns. "
                        "Each seed is scored with parameters tuned on the other seeds only.", ""]
+    tpath = os.path.join(args.out, "tune_params.json")
+    tparams = json.load(open(tpath)) if os.path.exists(tpath) else {}
     for method in args.methods:
-        P = {s: _tune_load(args.out, s, method) for s in seeds}
+        P = {s: _tune_load(args.out, s, method, with_mia=True) for s in seeds}
         P = {s: p for s, p in P.items() if p is not None}
         if len(P) < 2:
             lines += [f"## {method}: need >= 2 seeds with traj/premise/oracle_mu.npy (found {len(P)}), skipped", ""]
             continue
+        mnames = MIA_KEYS if all(p["M"] is not None for p in P.values()) else []
         fold = {}
         for s in P:
             tr = [P[x] for x in P if x != s]
@@ -947,19 +1002,23 @@ def tune(args, cfg):
                 g = p["G"][k]
                 rows.append(dict(method=method, heldout_seed=s, rule=r, k=k * SNAP_EVERY, score=float(p["score"][k]),
                                  gapavg=float(np.mean(g[4:8])), dAT=float(g[7]),
-                                 **{"gap_" + n: float(v) for n, v in zip(names, g)}))
+                                 **{"gap_" + n: float(v) for n, v in zip(names, g)},
+                                 **{"gap_" + n: float(v) for n, v in zip(mnames, p["M"][k] if mnames else [])}))
         allp = list(P.values())
         full = dict(Jargmin=_optuna_J("Jargmin", allp, args.tune_trials, 99),
                     Jonline=_optuna_J("Jonline", allp, args.tune_trials, 99))
         lines += [f"## Method: {method} (held-out seeds {list(P)})", "",
-                  "median over held-out seeds; gaps are abs distance to retrain (dF_nu in units of nu)", "",
-                  "| rule | k_hat | score | " + " | ".join(names) + " | gapavg |", "|---" * (len(names) + 4) + "|"]
+                  "median over held-out seeds; gaps are abs distance to retrain (dF_nu in units of nu). `none` is epoch 0 = "
+                  "the model BEFORE unlearning (theta0). k_hat is in steps; epoch = step / 4. MIA columns "
+                  + ("are reported, not optimised." if mnames else "need oracle_refs.npz (re-run --stage train)."), "",
+                  "| rule | k_hat | score | " + " | ".join(names + mnames) + " | gapavg |",
+                  "|---" * (len(names) + len(mnames) + 4) + "|"]
         mrows = [r for r in rows if r["method"] == method]
         for rule in dict.fromkeys(r["rule"] for r in mrows):
             rr = [r for r in mrows if r["rule"] == rule]
             lines.append(f"| {rule} | " + " | ".join(
                 [f"{np.median([r['k'] for r in rr]):.0f}", f"{np.median([r['score'] for r in rr]):.3f}"]
-                + [f"{np.median([r['gap_' + n] for r in rr]):.3f}" for n in names]
+                + [f"{np.median([r['gap_' + n] for r in rr]):.3f}" for n in names + mnames]
                 + [f"{np.median([r['gapavg'] for r in rr]):.2f}"]) + " |")
         lines += ["", "Parameters chosen per fold (tuned on the other seeds):", "",
                   "| held-out seed | J-argmin lambda | J-online lambda | J-online q |", "|---|---|---|---|"]
@@ -967,6 +1026,9 @@ def tune(args, cfg):
             lines.append(f"| {s} | {f['Jargmin']['lam']:.3g} | {f['Jonline']['lam']:.3g} | {f['Jonline']['q']} |")
         lines += ["", f"Tuned on all seeds (for a new run): J-argmin lambda = {full['Jargmin']['lam']:.3g}; "
                   f"J-online lambda = {full['Jonline']['lam']:.3g}, q = {full['Jonline']['q']}", ""]
+        tparams[method] = dict(Jargmin_lam=full["Jargmin"]["lam"], Jonline_lam=full["Jonline"]["lam"],
+                               Jonline_q=full["Jonline"]["q"])
+    json.dump(tparams, open(tpath, "w"), indent=1)
     open(os.path.join(args.out, "tune_results.md"), "w", encoding="utf-8").write("\n".join(lines))
     if rows:
         with open(os.path.join(args.out, "tune_results.csv"), "w", newline="", encoding="utf-8") as f:
@@ -991,6 +1053,8 @@ def main():
     ap.add_argument("--patience", type=int, default=30,
                     help="--stage toretrain: stop after this many snapshots without a new best gap to retrain")
     ap.add_argument("--tune_trials", type=int, default=100, help="Optuna trials for --stage tune (J lambda, q)")
+    ap.add_argument("--lam", nargs="*", default=None,
+                    help="J-argmin lambda per method for toretrain_report, e.g. ga=0.074 ft=0.359 (default: tune_params.json, else 1)")
     ap.add_argument("--seeds", type=int, nargs="*")
     ap.add_argument("--methods", nargs="*", default=["ga", "ft", "salun", "scrub"])
     ap.add_argument("--force", action="store_true")
